@@ -1,0 +1,241 @@
+namespace bvet
+
+// bvet - a touch report for agent-written Blood code.
+//
+// Blood forces every function to declare the services it uses in a
+// `needs { ... }` clause. bvet reads those declarations across a set of
+// .blood files and prints the receipt a human approver actually needs:
+// what this code touches, which functions touch it, and which functions
+// touch nothing at all. It reads declarations only - it never runs the
+// code it audits.
+
+/// One function that declared effects, and the services it declared.
+pub struct FnTouch {
+    name: str,
+    effects: Vec<str>,
+}
+
+/// The result of scanning one source text.
+pub struct ScanOut {
+    touched: Vec<FnTouch>,
+    pure: Vec<str>,
+}
+
+/// The comma-separated service list inside the first `{ ... }` group at or
+/// after `marker` on this line, or an empty list when there is none.
+pub fn brace_list(line: str, marker: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if line.contains(marker) {
+        let after = line.split(marker)[1]
+        if after.contains("{") {
+            let inner = after.split("{")[1].split("}")[0]
+            if !inner.trim().is_empty() {
+                for e in inner.split(",") {
+                    let t = e.trim()
+                    if !t.is_empty() {
+                        out.push(t)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scan Blood source and collect every function's declared effects.
+/// A function counts as touched when a `needs { ... }` clause appears in
+/// its signature, or when its body opens a `provide { ... }` block (which
+/// grants services without a `needs` clause). Any other function is pure.
+/// Only lines that begin a declaration are read as declarations, so code
+/// that merely mentions `fn` or `needs` - in strings, tests, or ordinary
+/// expressions - is never mistaken for a signature.
+pub fn scan(src: str) -> ScanOut {
+    let touched = Vec.new<FnTouch>()
+    let pure = Vec.new<str>()
+    let current = ""
+    let have_fn = false
+    let recorded = false
+    let provided = false
+    for line in src.lines() {
+        let t = line.trim()
+        let is_fn = t.starts_with("fn ") || t.starts_with("pub fn ")
+        if is_fn {
+            if have_fn && !recorded {
+                pure.push(current)
+            }
+            let rest = t.split("fn ")[1]
+            current = rest.split("(")[0].trim()
+            have_fn = true
+            recorded = false
+            provided = false
+        }
+        if have_fn && !recorded && (is_fn || t.starts_with("needs")) && t.contains("needs {") {
+            let effs = brace_list(t, "needs")
+            touched.push(FnTouch { name: current.clone(), effects: effs })
+            recorded = true
+        }
+        if have_fn && !provided && (is_fn || t.starts_with("provide")) && t.contains("provide {") {
+            let grants = brace_list(t, "provide")
+            if !grants.is_empty() {
+                let effs = Vec.new<str>()
+                for g in grants {
+                    effs.push("${g} (via provide)")
+                }
+                touched.push(FnTouch { name: current.clone(), effects: effs })
+                provided = true
+                recorded = true
+            }
+        }
+    }
+    if have_fn && !recorded {
+        pure.push(current)
+    }
+    ScanOut { touched: touched, pure: pure }
+}
+
+/// A one-line plain-words gloss for the services bvet knows. Anything not
+/// listed prints as its raw service name - bvet never guesses.
+pub fn gloss(service: str) -> str {
+    if service == "std.sys.Fs" {
+        "files on disk"
+    } else if service == "std.sys.Stdio" {
+        "terminal in/out"
+    } else if service == "std.sys.Clock" {
+        "the clock"
+    } else if service == "std.sys.Random" {
+        "randomness"
+    } else if service == "std.sys.Env" {
+        "environment and arguments"
+    } else if service == "std.os.Libc" {
+        "raw operating-system calls"
+    } else if service == "std.sys.Host" {
+        "the full host bundle"
+    } else {
+        ""
+    }
+}
+
+pub fn print_list(items: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let first = true
+    for it in items {
+        if first {
+            first = false
+        } else {
+            std.sys.Stdio.write_out(", ")?
+        }
+        std.sys.Stdio.write_out(it)?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.write_out("usage: bvet FILE.blood [FILE.blood ...]\n")?
+            1
+        } else {
+            let outs = Vec.new<ScanOut>()
+            let footprint = Vec.new<str>()
+            let files: u64 = 0
+            let total_touched: u64 = 0
+            let total_pure: u64 = 0
+            for path in args {
+                let src = std.sys.Fs.read_text(path)?
+                files = files + 1
+                let out = scan(src)
+                total_touched = total_touched + out.touched.len()
+                total_pure = total_pure + out.pure.len()
+                for t in out.touched {
+                    for e in t.effects {
+                        if !footprint.contains(e) {
+                            footprint.push(e.clone())
+                        }
+                    }
+                }
+                outs.push(out)
+            }
+            std.sys.Stdio.write_out("BVET - touch report\n")?
+            std.sys.Stdio.write_out("files scanned: ${files}\n")?
+            std.sys.Stdio.write_out("functions that touch something: ${total_touched}\n")?
+            std.sys.Stdio.write_out("functions that touch nothing (pure): ${total_pure}\n")?
+            std.sys.Stdio.write_out("\nTOTAL FOOTPRINT - every service this code may touch:\n")?
+            if footprint.is_empty() {
+                std.sys.Stdio.write_out("  (nothing - this code declares no effects at all)\n")?
+            }
+            for f in footprint {
+                let g = gloss(f)
+                if g.is_empty() {
+                    std.sys.Stdio.write_out("  $f\n")?
+                } else {
+                    std.sys.Stdio.write_out("  $f - $g\n")?
+                }
+            }
+            std.sys.Stdio.write_out("\nWHO TOUCHES WHAT:\n")?
+            for out in outs {
+                for t in out.touched {
+                    std.sys.Stdio.write_out("  ${t.name} -> ")?
+                    print_list(t.effects)?
+                    std.sys.Stdio.write_out("\n")?
+                }
+            }
+            if total_pure > 0 {
+                std.sys.Stdio.write_out("\nPURE (no declared effects):\n  ")?
+                let first: bool = true
+                for out in outs {
+                    for p in out.pure {
+                        if first {
+                            first = false
+                        } else {
+                            std.sys.Stdio.write_out(", ")?
+                        }
+                        std.sys.Stdio.write_out(p)?
+                    }
+                }
+                std.sys.Stdio.write_out("\n")?
+            }
+            0
+        }
+    }
+}
+
+test "scan finds declared effects" {
+    let src = "pub fn read_it() needs { std.sys.Fs } { }\npub fn add(a: u64, b: u64) -> u64 { a + b }"
+    let out = scan(src)
+    assert out.touched.len() == 1
+    assert out.touched[0].name == "read_it"
+    assert out.touched[0].effects.len() == 1
+    assert out.touched[0].effects[0] == "std.sys.Fs"
+    assert out.pure.len() == 1
+    assert out.pure[0] == "add"
+}
+
+test "scan handles several effects on one function" {
+    let src = "pub fn main() needs { std.sys.Env, std.sys.Stdio } { }"
+    let out = scan(src)
+    assert out.touched.len() == 1
+    assert out.touched[0].effects.len() == 2
+    assert out.pure.is_empty()
+}
+
+test "scan of empty source finds nothing" {
+    let out = scan("")
+    assert out.touched.is_empty()
+    assert out.pure.is_empty()
+}
+
+test "scan ignores fn and needs mentioned in code and strings" {
+    let src = "pub fn real() -> u64 { 1 }\nlet have_fn = true\nlet s = \"pub fn fake() needs { std.sys.Fs }\""
+    let out = scan(src)
+    assert out.touched.is_empty()
+    assert out.pure.len() == 1
+    assert out.pure[0] == "real"
+}
+
+test "scan records a provide grant as a touch" {
+    let src = "pub fn main() -> u8 {\n    provide { std.sys.Host } {\n        0\n    }\n}"
+    let out = scan(src)
+    assert out.touched.len() == 1
+    assert out.touched[0].name == "main"
+    assert out.touched[0].effects[0] == "std.sys.Host (via provide)"
+    assert out.pure.is_empty()
+}
