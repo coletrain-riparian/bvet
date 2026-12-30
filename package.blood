@@ -1,0 +1,5 @@
+Package {
+name: "bvet"
+version: "0.1.0"
+entry: "bvet.main"
+}
